@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto"
+import { isIP } from "node:net"
 import { NextResponse } from "next/server"
 import nodemailer from "nodemailer"
 import { z } from "zod"
@@ -104,11 +106,72 @@ async function notifyTeam(lead: Lead) {
   }
 }
 
+const MAX_BODY_BYTES = 16_384
+const CONTACT_WINDOW_MS = 10 * 60 * 1000
+const contactBuckets = new Map<string, { hits: number; expiresAt: number }>()
+
+// A bounded per-instance backstop, not a replacement for edge rate limiting.
+function retryAfter(key: string, limit: number, now = Date.now()): number {
+  const bucket = contactBuckets.get(key)
+  if (bucket && bucket.expiresAt > now) {
+    if (bucket.hits >= limit) return Math.ceil((bucket.expiresAt - now) / 1000)
+    bucket.hits += 1
+    return 0
+  }
+  contactBuckets.delete(key)
+  if (contactBuckets.size >= 4096) {
+    const oldest = contactBuckets.keys().next().value
+    if (oldest !== undefined) contactBuckets.delete(oldest)
+  }
+  contactBuckets.set(key, { hits: 1, expiresAt: now + CONTACT_WINDOW_MS })
+  return 0
+}
+
+async function readContactBody(req: Request): Promise<string | null> {
+  if (Number(req.headers.get("content-length")) > MAX_BODY_BYTES) return null
+  if (!req.body) return ""
+  const reader = req.body.getReader()
+  const decoder = new TextDecoder("utf-8", { fatal: true })
+  let size = 0
+  let body = ""
+  try {
+    while (true) {
+      const chunk = await reader.read()
+      if (chunk.done) return body + decoder.decode()
+      size += chunk.value.byteLength
+      if (size > MAX_BODY_BYTES) {
+        void reader.cancel().catch(() => undefined)
+        return null
+      }
+      body += decoder.decode(chunk.value, { stream: true })
+    }
+  } finally {
+    reader.releaseLock()
+  }
+}
+
+function tooManyRequests(wait: number) {
+  return NextResponse.json(
+    { error: "Too many contact requests. Please try again shortly." },
+    { status: 429, headers: { "Retry-After": String(wait) } },
+  )
+}
+
 export async function POST(request: Request) {
+  const isNonProductionDeployment = process.env.VERCEL_ENV === "preview" ||
+    process.env.VERCEL_ENV === "development" ||
+    (Boolean(process.env.VERCEL_TARGET_ENV) && process.env.VERCEL_TARGET_ENV !== "production")
+  if (process.env.VERCEL_ENV === "production" && !isNonProductionDeployment) {
+    const ip = request.headers.get("x-vercel-forwarded-for")?.trim()
+    if (ip && isIP(ip)) {
+      const wait = retryAfter("ip:" + createHash("sha256").update(ip).digest("hex"), 20)
+      if (wait) return tooManyRequests(wait)
+    }
+  }
   let body: unknown
   try {
-    const raw = await request.text()
-    if (new TextEncoder().encode(raw).length > 16384) {
+    const raw = await readContactBody(request)
+    if (raw === null) {
       return NextResponse.json({ error: "Request too large" }, { status: 413 })
     }
     body = JSON.parse(raw)
@@ -120,11 +183,13 @@ export async function POST(request: Request) {
     return NextResponse.json({ error: "Invalid contact details" }, { status: 400 })
   }
   const lead = parsed.data
-  // The approved protected preview must never send email or write real leads.
-  if (process.env.VERCEL_ENV === "preview" && process.env.VERCEL_GIT_COMMIT_REF === "preview/measurement-20261110") {
+  // Vercel previews must never send real email or write to production tables.
+  if (isNonProductionDeployment) {
     return NextResponse.json({ success: true, simulated: true })
   }
 
+  const wait = retryAfter("email:" + createHash("sha256").update(lead.email).digest("hex"), 5)
+  if (wait) return tooManyRequests(wait)
 
   // Try both; the request only fails if NOTHING captured the lead.
   let saved = false
